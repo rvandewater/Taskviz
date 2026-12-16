@@ -9,6 +9,7 @@ from pathlib import Path
 
 from taskviz import cohort, figure, page, tables
 from taskviz.task import TaskError, read_task
+from taskviz.timing import read_label_timing
 
 
 def _write(text: str, output: str | None) -> None:
@@ -51,6 +52,24 @@ def _cohort_arguments(parser, required: bool) -> None:
     )
 
 
+def _timing_arguments(parser) -> None:
+    parser.add_argument(
+        "--cohort-stats",
+        help="a cohort statistics JSON (meds_summary_stats) with time_to_label_event: draws when labels were "
+        "settled on that dataset, under the windows (optional)",
+    )
+    parser.add_argument("--split", help="with --cohort-stats: one split's times (e.g. train) instead of all")
+
+
+def _timing(args):
+    if not getattr(args, "cohort_stats", None):
+        return None
+    timing = read_label_timing(Path(args.cohort_stats), split=args.split)
+    if timing is None:
+        print("taskviz: the cohort statistics have no time to the label event to draw", file=sys.stderr)
+    return timing
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="taskviz", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -62,6 +81,7 @@ def main(argv: list[str] | None = None) -> int:
     fig.add_argument("--title")
     fig.add_argument("--no-background", action="store_true", help="transparent, without the panel")
     fig.add_argument("--no-legend", action="store_true")
+    _timing_arguments(fig)
 
     tab = commands.add_parser("table", help="the task's windows or predicates as a table")
     tab.add_argument("config")
@@ -81,6 +101,7 @@ def main(argv: list[str] | None = None) -> int:
     pg.add_argument("--theme", choices=["auto", "light", "dark"], default="auto")
     pg.add_argument("--title")
     pg.add_argument("-o", "--output")
+    _timing_arguments(pg)
 
     args = parser.parse_args(argv)
     try:
@@ -92,6 +113,7 @@ def main(argv: list[str] | None = None) -> int:
                 title=args.title,
                 background=not args.no_background,
                 legend=not args.no_legend,
+                label_timing=_timing(args),
             )
         elif args.command == "table":
             table = tables.windows_table(task) if args.what == "windows" else tables.predicates_table(task)
@@ -104,7 +126,12 @@ def main(argv: list[str] | None = None) -> int:
                 text = _render(counts.table(args.min_count), args.format)
         else:
             text = page.render_html(
-                task, _counts(args), theme=args.theme, title=args.title, min_count=args.min_count
+                task,
+                _counts(args),
+                theme=args.theme,
+                title=args.title,
+                min_count=args.min_count,
+                label_timing=_timing(args),
             )
     except (TaskError, FileNotFoundError, ValueError, ImportError) as error:
         print(f"taskviz: {error}", file=sys.stderr)

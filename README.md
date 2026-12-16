@@ -56,6 +56,32 @@ Four cases get special treatment:
 
 ![30-day readmission: the target window is counted from the discharge that ends the input window](examples/figures/readmission_risk.svg)
 
+### When labels were settled (optional)
+
+The figure shows the label window as the task defines it, and a long window can still have all its outcomes
+early in it. Given a dataset's cohort statistics from
+[meds_summary_stats](https://github.com/Medical-Event-Data-Standard/meds_summary_stats) with a
+`time_to_label_event` block, a row under the windows shows when labels were actually settled there: days from
+the prediction time to the label event, for positives (the outcome) and for every sample (a negative is
+settled at its window's end). Each is drawn as a box over the quartiles, a line over the other reported
+quantiles, and a tick at the median.
+
+```bash
+taskviz figure task.yaml --cohort-stats cohort_stats/MIMIC-IV/3.1/task.json -o figure.svg
+taskviz figure task.yaml --cohort-stats stats.json --split train -o figure.svg  # the training distribution
+```
+
+```python
+from taskviz import read_label_timing, read_task, render_svg
+
+svg = render_svg(read_task("task.yaml"), label_timing=read_label_timing("stats.json", split="train"))
+```
+
+Without `--cohort-stats` nothing changes. When the label window has a fixed end, the times are on the axis
+itself. When it ends on an event, which has no fixed place on the axis, they are scaled to the window's
+drawn length, and the row says so. A distribution the document withholds (too few positives to show) is not
+drawn.
+
 ### On a website
 
 The SVG carries its own styles and fonts stack, has no scripts, and scales to its container.
