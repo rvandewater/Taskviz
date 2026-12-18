@@ -195,3 +195,75 @@ def test_cli_writes_figure_tables_and_counts(meds_root, mortality_config, tmp_pa
     )
     assert "<svg" in (tmp_path / "p.html").read_text()
     assert main(["figure", str(tmp_path / "missing.yaml")]) == 1
+
+
+def _cohort_stats(all_days: dict, positive: dict | None = None, by_split: dict | None = None) -> dict:
+    """The part of a meds_summary_stats cohort document that Taskviz reads."""
+    block = {"present": True, "days": {"all": all_days, "positive": positive or {"suppressed": True}}}
+    if by_split is not None:
+        block["by_split"] = by_split
+    return {"dataset": {"dataset_name": "synthetic"}, "time_to_label_event": block}
+
+
+QUARTILES = {"n": 900, "quantiles": {"p5": 1.0, "p25": 2.0, "p50": 4.0, "p75": 7.5, "p95": 13.0}}
+AT_THE_END = {"n": 900, "quantiles": {"p25": 30.0, "p50": 30.0, "p75": 30.0}}
+
+
+def test_label_timing_is_drawn_only_when_given():
+    from taskviz import read_label_timing
+
+    task = read_task(EXAMPLES / "readmission_risk.yaml")
+    assert "label event" not in texts(render_svg(task))
+
+    timing = read_label_timing(_cohort_stats(AT_THE_END, QUARTILES))
+    found = texts(render_svg(task, label_timing=timing))
+    assert "label event" in found and "synthetic" in found
+    assert "positives: median 4d (IQR 2d–7.5d)" in found
+    assert "all: median 30d (IQR 30d–30d)" in found
+    # A fixed 30-day window: the times are on the axis itself.
+    assert not any(t.startswith("scaled to the window") for t in found)
+
+
+def test_label_timing_until_an_event_is_scaled_to_the_window():
+    from taskviz import read_label_timing
+
+    task = read_task(EXAMPLES / "inhospital_mortality.yaml")
+    found = texts(render_svg(task, label_timing=read_label_timing(_cohort_stats(QUARTILES))))
+    assert "scaled to the window: 13d at its end" in found
+    # Positives withheld by the document's floors are not drawn.
+    assert not any(t.startswith("positives") for t in found)
+
+
+def test_label_timing_withheld_or_absent_draws_nothing():
+    from taskviz import read_label_timing
+
+    assert read_label_timing({"time_to_label_event": {"present": False}}) is None
+    assert read_label_timing(_cohort_stats({"suppressed": True})) is None
+    assert read_label_timing({"counts": {}}) is None
+
+
+def test_label_timing_for_one_split():
+    from taskviz import read_label_timing
+
+    doc = _cohort_stats(AT_THE_END, by_split={"train": {"all": QUARTILES, "positive": {"suppressed": True}}})
+    timing = read_label_timing(doc, split="train")
+    assert timing.all.median == 4.0 and timing.split == "train"
+    found = texts(render_svg(read_task(EXAMPLES / "readmission_risk.yaml"), label_timing=timing))
+    assert "label event (train)" in found
+    with pytest.raises(ValueError, match="split 'held_out'"):
+        read_label_timing(doc, split="held_out")
+
+
+def test_cli_draws_label_timing_from_cohort_stats(tmp_path, capsys):
+    stats = tmp_path / "cohort.json"
+    stats.write_text(json.dumps(_cohort_stats(AT_THE_END, QUARTILES)))
+    config = str(EXAMPLES / "readmission_risk.yaml")
+    assert main(["figure", config, "-o", str(tmp_path / "f.svg"), "--cohort-stats", str(stats)]) == 0
+    assert "label event" in texts((tmp_path / "f.svg").read_text())
+    assert main(["page", config, "-o", str(tmp_path / "p.html"), "--cohort-stats", str(stats)]) == 0
+    assert "label event" in (tmp_path / "p.html").read_text()
+
+    stats.write_text(json.dumps({"time_to_label_event": {"present": False}}))
+    assert main(["figure", config, "-o", str(tmp_path / "g.svg"), "--cohort-stats", str(stats)]) == 0
+    assert "no time to the label event" in capsys.readouterr().err
+    assert "label event" not in texts((tmp_path / "g.svg").read_text())

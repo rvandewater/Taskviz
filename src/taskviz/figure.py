@@ -6,6 +6,12 @@ has its own colour and the prediction time is marked with a diamond. A repeated 
 row of small bars, one per prediction time, and a gap between the prediction time and the start of the label
 window is measured out.
 
+Optionally, with a :class:`~taskviz.timing.LabelTiming` read from a dataset's cohort statistics, a row under
+the windows shows when labels were settled on that dataset: the spread of days from the prediction time to
+the label event, for positives and for every sample. It is drawn on the axis when the label window's end is a
+fixed time; when it ends on an event (which has no fixed place on the axis), on a scale of its own that runs
+from the prediction time to the window's drawn end, and the row says so.
+
 The SVG carries its own styles and no scripts, so it works as an ``<img>``, inlined in a page, or in a
 Markdown file. Every element has a ``tv-*`` class, so a page that inlines it can restyle it.
 """
@@ -18,6 +24,7 @@ from datetime import timedelta
 from xml.sax.saxutils import escape, quoteattr
 
 from taskviz.task import Side, Task, Window, humanize, parse_duration
+from taskviz.timing import LabelTiming, Spread, days_text
 
 THEMES = {
     "light": {
@@ -89,6 +96,11 @@ def _rules(colors: dict, scope: str) -> str:
         f"{scope} .tv-gap{{stroke:{c['text']}}}"
         f"{scope} .tv-gap-label{{fill:{c['text']}}}"
         f"{scope} .tv-break{{fill:{c['bg']}}}"
+        f"{scope} .tv-event-box{{fill:{c['bar']}}}"
+        f"{scope} .tv-event-box.tv-is-positive{{fill:{c['label']}}}"
+        f"{scope} .tv-event-range{{stroke:{c['bar']}}}"
+        f"{scope} .tv-event-range.tv-is-positive{{stroke:{c['label']}}}"
+        f"{scope} .tv-event-median{{stroke:{c['text']}}}"
     )
 
 
@@ -107,6 +119,10 @@ def _style(theme: str, scope: str) -> str:
         f"{scope} .tv-anchor-label{{font-weight:600}}"
         f"{scope} .tv-open{{stroke-width:2.5;stroke-dasharray:6 4;fill:none}}"
         f"{scope} .tv-break-mark{{stroke-width:1.5;fill:none}}"
+        f"{scope} .tv-event-box{{fill-opacity:0.45}}"
+        f"{scope} .tv-event-range{{stroke-width:1.5}}"
+        f"{scope} .tv-event-median{{stroke-width:2}}"
+        f"{scope} .tv-event-label{{font-size:11px}}"
     )
     if theme == "auto":
         dark = _rules(THEMES["dark"], scope)
@@ -249,6 +265,7 @@ def render_svg(
     width: int = 960,
     background: bool = True,
     legend: bool = True,
+    label_timing: LabelTiming | None = None,
 ) -> str:
     """The task's timeline as an SVG document.
 
@@ -260,6 +277,8 @@ def render_svg(
         width: the width of the drawing's coordinate system; the SVG itself scales to its container.
         background: draw the rounded panel behind the timeline. Without it the SVG is transparent.
         legend: draw the legend under the axis.
+        label_timing: when labels were settled on a dataset (:func:`taskviz.timing.read_label_timing`).
+            Without it, the default, the figure is drawn from the task alone.
 
     Raises:
         ValueError: a window side could not be placed (see :func:`can_draw`), or the theme is unknown.
@@ -273,7 +292,9 @@ def render_svg(
     shift = 26 if title else 0
     left, right, row_height, top = 150, width - 20, 56, 50 + shift
     every = _every_hours(task)
-    axis_y = top + len(rows) * row_height + 4 + (_EVERY_ROW if every else 0)
+    timing = label_timing if label_timing is not None and label_timing.spreads else None
+    timing_row = _TIMING_ROW if timing else 0
+    axis_y = top + len(rows) * row_height + 4 + (_EVERY_ROW if every else 0) + timing_row
     height = axis_y + 22 + (30 if legend else 6)
 
     segments = _segments(task)
@@ -345,6 +366,9 @@ def render_svg(
     _draw_gap(svg, rows, position, top, row_height)
     if every:
         _draw_every(svg, task, every, by_origin, top + len(rows) * row_height + 10, left, right)
+    if timing:
+        y = top + len(rows) * row_height + (_EVERY_ROW if every else 0) + timing_row / 2
+        _draw_label_timing(svg, rows, timing, position, by_origin, y, left, right)
 
     breaks = [at for segment in segments for at in segment.breaks]
     breaks += [segment.end + between / 2 for segment in segments[:-1]]
@@ -359,7 +383,7 @@ def render_svg(
 
     svg.parts += svg.late
     if legend:
-        _draw_legend(svg, left, height - 12)
+        _draw_legend(svg, left, height - 12, timing is not None)
 
     label = f"Timeline of the task's windows around the trigger ({task.trigger_text})"
     return (
@@ -542,7 +566,83 @@ def _draw_every(svg: _Svg, task: Task, every: float, by_origin: dict, y: float, 
     svg.add("text", note, late=True, class_="tv-note", x=min(last + 10, right - 2), y=y + 4)
 
 
-def _draw_legend(svg: _Svg, x: float, y: float) -> None:
+_TIMING_ROW = 62  # the height of the row of label event times
+
+
+def _draw_label_timing(svg: _Svg, rows: list[Window], timing: LabelTiming, position, by_origin, y, left, right):
+    """When labels were settled: a box (quartiles), a line (the reported quantiles) and a median tick per
+    distribution, positives above every sample, from the prediction time on."""
+    name = "label event" + (f" ({timing.split})" if timing.split else "")
+    svg.add("text", name, late=True, class_="tv-name", x=left - 10, y=y + 4, text_anchor="end")
+    if timing.dataset:
+        svg.add("text", timing.dataset, late=True, class_="tv-note", x=left - 10, y=y + 18, text_anchor="end")
+
+    index = _index_side(rows)
+    target = next((row for row in rows if row.label), None)
+    # The stretch of the axis the prediction time is on, and its hours there: a fixed time, or an event
+    # that has a stretch of its own (a prediction at discharge).
+    if index is not None and index.kind == "fixed":
+        segment, base = by_origin[index.origin], index.hours
+    elif index is not None and index.key in by_origin:
+        segment, base = by_origin[index.key], 0.0
+    else:
+        segment = None
+    if segment is None or target is None:
+        # No prediction time on the axis to count from: the numbers only.
+        text = "; ".join(f"{label}: median {days_text(s.median)}" for label, s in timing.spreads if s.median)
+        svg.add("text", f"after the prediction time, {text}", late=True, class_="tv-note", x=left + 4, y=y + 4)
+        return
+
+    origin = segment.x(base)
+    end = target.end
+    if end.kind == "fixed" and end.origin == segment.origin:
+
+        def at(days: float) -> float:
+            return segment.x(base + 24 * days)
+
+        note = None
+    else:
+        # The window ends on an event, which has no fixed place on the axis: scale the times to the window's
+        # drawn length, its end standing for the furthest quantile reported.
+        reach = position(end)
+        reach = reach if reach is not None and reach > origin + 40 else right - 40
+        furthest = max(s.range[1] for _, s in timing.spreads)
+        furthest = furthest if furthest > 0 else 1
+
+        def at(days: float) -> float:
+            return origin + days / furthest * (reach - origin)
+
+        note = f"scaled to the window: {days_text(furthest)} at its end"
+
+    def clamp(x: float) -> float:
+        return min(max(x, left), right)
+
+    for k, (label, spread) in enumerate(timing.spreads):
+        _draw_spread(svg, spread, at, clamp, y - 8 + 16 * k if len(timing.spreads) == 2 else y, label, right)
+    if note:
+        svg.add("text", note, late=True, class_="tv-note", x=right - 2, y=y + 26, text_anchor="end")
+
+
+def _draw_spread(svg: _Svg, spread: Spread, at, clamp, y: float, label: str, right: float) -> None:
+    positive = " tv-is-positive" if label == "positives" else ""
+    lo, hi = (clamp(at(d)) for d in spread.range)
+    svg.add("line", class_=f"tv-event-range{positive}", x1=lo, x2=max(hi, lo + 1), y1=y, y2=y)
+    if spread.box:
+        a, b = (clamp(at(d)) for d in spread.box)
+        svg.add("rect", class_=f"tv-event-box{positive}", x=a, y=y - 4, width=max(b - a, 2), height=8, rx=2)
+    if spread.median is not None:
+        m = clamp(at(spread.median))
+        svg.add("line", class_="tv-event-median", x1=m, x2=m, y1=y - 5, y2=y + 5)
+    text = f"{label}: median {days_text(spread.median)}" if spread.median is not None else label
+    if spread.box:
+        text += f" (IQR {days_text(spread.box[0])}–{days_text(spread.box[1])})"
+    if hi + 8 + 6.2 * len(text) <= right:
+        svg.add("text", text, late=True, class_="tv-event-label", x=hi + 8, y=y + 4)
+    else:
+        svg.add("text", text, late=True, class_="tv-event-label", x=lo - 8, y=y + 4, text_anchor="end")
+
+
+def _draw_legend(svg: _Svg, x: float, y: float, timing: bool = False) -> None:
     svg.add("rect", class_="tv-bar", x=x, y=y - 9, width=10, height=10, rx=2)
     svg.add("text", "window", class_="tv-legend", x=x + 15, y=y)
     svg.add("rect", class_="tv-bar tv-is-label", x=x + 78, y=y - 9, width=10, height=10, rx=2)
@@ -551,3 +651,7 @@ def _draw_legend(svg: _Svg, x: float, y: float) -> None:
     svg.add("text", "prediction time", class_="tv-legend", x=x + 203, y=y)
     svg.add("line", class_="tv-open", x1=x + 306, x2=x + 326, y1=y - 4, y2=y - 4)
     svg.add("text", "until an event", class_="tv-legend", x=x + 332, y=y)
+    if timing:
+        svg.add("rect", class_="tv-event-box tv-is-positive", x=x + 432, y=y - 8, width=16, height=8, rx=2)
+        svg.add("line", class_="tv-event-median", x1=x + 440, x2=x + 440, y1=y - 9, y2=y + 1)
+        svg.add("text", "label event: quartiles, median", class_="tv-legend", x=x + 454, y=y)
